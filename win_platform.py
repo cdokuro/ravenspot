@@ -1341,6 +1341,225 @@ def shell_icon_rgba(parsing_name, px=64):
             pass
 
 
+# ── Everything (voidtools) instant file search over its WM_COPYDATA IPC ─────────
+# Talks to a running Everything directly (no SDK DLL / es.exe needed). Each query makes
+# a message-only reply window on the calling thread, sends EVERYTHING_IPC_QUERYW and
+# pumps messages until the result list arrives. RavenSpot may run elevated while
+# Everything is not, so the reply window must accept WM_COPYDATA across UIPI.
+_EV_WINDOW_CLASSES = ("EVERYTHING_TASKBAR_NOTIFICATION", "EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)")
+_EV_COPYDATA_QUERYW = 2
+_EV_REPLY_ID = 0x52535054  # 'RSPT'
+_EV_FOLDER = 0x1
+_ev_class_lock = threading.Lock()
+_ev_class_atom = None
+_ev_wndproc_ref = None
+_ev_replies = {}  # hwnd -> bytes
+
+
+def _ev_find_window():
+    u32 = ctypes.windll.user32
+    u32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+    u32.FindWindowW.restype = ctypes.c_void_p
+    for cls in _EV_WINDOW_CLASSES:
+        h = u32.FindWindowW(cls, None)
+        if h:
+            return h
+    return None
+
+
+def everything_available() -> bool:
+    return bool(IS_WINDOWS and _ev_find_window())
+
+
+EVERYTHING_URL = "https://www.voidtools.com/"
+
+
+def everything_exe_path() -> str:
+    """Installed-but-not-running Everything.exe, or "" if it is not installed."""
+    if not IS_WINDOWS:
+        return ""
+    bases = [os.environ.get(k, "") for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")]
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        bases.append(os.path.join(local, "Programs"))
+    for base in bases:
+        if not base:
+            continue
+        for sub in ("Everything", "Everything 1.5a"):
+            for exe in ("Everything.exe", "Everything64.exe"):
+                p = os.path.join(base, sub, exe)
+                if os.path.isfile(p):
+                    return p
+    return ""
+
+
+def _ev_register_class():
+    global _ev_class_atom, _ev_wndproc_ref
+    with _ev_class_lock:
+        if _ev_class_atom:
+            return True
+        u32 = ctypes.windll.user32
+        LRESULT = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+
+        class COPYDATASTRUCT(ctypes.Structure):
+            _fields_ = [("dwData", ctypes.c_size_t), ("cbData", ctypes.c_uint32), ("lpData", ctypes.c_void_p)]
+
+        u32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        u32.DefWindowProcW.restype = LRESULT
+
+        def _proc(hwnd, msg, wparam, lparam):
+            if msg == 0x004A and lparam:  # WM_COPYDATA
+                try:
+                    cds = ctypes.cast(lparam, ctypes.POINTER(COPYDATASTRUCT)).contents
+                    if cds.dwData == _EV_REPLY_ID and cds.lpData and cds.cbData:
+                        _ev_replies[hwnd] = ctypes.string_at(cds.lpData, cds.cbData)
+                        return 1
+                except Exception:
+                    pass
+            return u32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        _ev_wndproc_ref = WNDPROC(_proc)
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", ctypes.c_uint), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int), ("hInstance", ctypes.c_void_p), ("hIcon", ctypes.c_void_p),
+                        ("hCursor", ctypes.c_void_p), ("hbrBackground", ctypes.c_void_p),
+                        ("lpszMenuName", ctypes.c_wchar_p), ("lpszClassName", ctypes.c_wchar_p)]
+
+        k32 = ctypes.windll.kernel32
+        k32.GetModuleHandleW.restype = ctypes.c_void_p
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = _ev_wndproc_ref
+        wc.hInstance = k32.GetModuleHandleW(None)
+        wc.lpszClassName = "RavenSpotEverythingReply"
+        u32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        u32.RegisterClassW.restype = ctypes.c_uint16
+        atom = u32.RegisterClassW(ctypes.byref(wc))
+        if not atom:
+            return False
+        _ev_class_atom = atom
+        return True
+
+
+def everything_search(text, max_results=200, timeout=1.5):
+    """Return a list of full paths from Everything, or None when Everything is not running
+    or did not answer (caller falls back to its own search)."""
+    if not IS_WINDOWS or not text:
+        return None
+    ev_hwnd = _ev_find_window()
+    if not ev_hwnd or not _ev_register_class():
+        return None
+    u32 = ctypes.windll.user32
+    k32 = ctypes.windll.kernel32
+    u32.CreateWindowExW.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32,
+                                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    u32.CreateWindowExW.restype = ctypes.c_void_p
+    u32.DestroyWindow.argtypes = [ctypes.c_void_p]
+    u32.SendMessageTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p,
+                                        ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_size_t)]
+    u32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+    u32.PeekMessageW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+    u32.TranslateMessage.argtypes = [ctypes.c_void_p]
+    u32.DispatchMessageW.argtypes = [ctypes.c_void_p]
+    k32.GetModuleHandleW.restype = ctypes.c_void_p
+    HWND_MESSAGE = ctypes.c_void_p(-3)
+    hwnd = u32.CreateWindowExW(0, "RavenSpotEverythingReply", None, 0, 0, 0, 0, 0,
+                               HWND_MESSAGE, None, k32.GetModuleHandleW(None), None)
+    if not hwnd:
+        return None
+    try:
+        try:  # let a non-elevated Everything reply to an elevated RavenSpot
+            u32.ChangeWindowMessageFilterEx.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint32, ctypes.c_void_p]
+            u32.ChangeWindowMessageFilterEx(hwnd, 0x004A, 1, None)
+        except Exception:
+            pass
+
+        # EVERYTHING_IPC_QUERYW: reply_hwnd, reply_copydata_message, search_flags, offset,
+        # max_results (all DWORD) + NUL-terminated UTF-16 search string
+        q = text.encode("utf-16-le") + b"\x00\x00"
+        payload = struct.pack("<IIIII", int(hwnd) & 0xFFFFFFFF, _EV_REPLY_ID, 0, 0, int(max_results)) + q
+        buf = ctypes.create_string_buffer(payload, len(payload))
+
+        class COPYDATASTRUCT(ctypes.Structure):
+            _fields_ = [("dwData", ctypes.c_size_t), ("cbData", ctypes.c_uint32), ("lpData", ctypes.c_void_p)]
+
+        cds = COPYDATASTRUCT(_EV_COPYDATA_QUERYW, len(payload), ctypes.cast(buf, ctypes.c_void_p))
+        out = ctypes.c_size_t(0)
+        ok = u32.SendMessageTimeoutW(ev_hwnd, 0x004A, int(hwnd), ctypes.byref(cds), 0x0002, 1000, ctypes.byref(out))
+        if not ok or not out.value:
+            return None
+
+        msg = (ctypes.c_byte * 64)()
+        deadline = time.monotonic() + float(timeout)
+        while hwnd not in _ev_replies and time.monotonic() < deadline:
+            while u32.PeekMessageW(msg, hwnd, 0, 0, 1):  # PM_REMOVE
+                u32.TranslateMessage(msg)
+                u32.DispatchMessageW(msg)
+            if hwnd in _ev_replies:
+                break
+            time.sleep(0.003)
+        data = _ev_replies.pop(hwnd, None)
+        if data is None or len(data) < 28:
+            return None
+        # EVERYTHING_IPC_LISTW: totfolders, totfiles, totitems, numfolders, numfiles, numitems, offset
+        numitems = struct.unpack_from("<7I", data, 0)[5]
+
+        def _wstr(off):
+            end = off
+            while end + 1 < len(data) and data[end:end + 2] != b"\x00\x00":
+                end += 2
+            return data[off:end].decode("utf-16-le", errors="replace")
+
+        paths = []
+        for i in range(numitems):
+            base = 28 + i * 12
+            if base + 12 > len(data):
+                break
+            flags, fn_off, path_off = struct.unpack_from("<III", data, base)
+            if flags & 0x2:  # EVERYTHING_IPC_DRIVE
+                paths.append(_wstr(fn_off))
+                continue
+            paths.append(os.path.join(_wstr(path_off), _wstr(fn_off)))
+        return paths
+    except Exception:
+        return None
+    finally:
+        _ev_replies.pop(hwnd, None)
+        u32.DestroyWindow(hwnd)
+
+
+def rank_file_results(paths, query, limit=35):
+    """Order Everything hits for a launcher: name matches first, user folders before
+    system/app-data noise, shallow paths before deep ones."""
+    qf = fold_text(query).strip()
+    home = fold_text(os.path.expanduser("~"))
+    noisy = ("\\windows\\", "\\appdata\\", "\\$recycle.bin", "\\windowsapps\\", "\\programdata\\",
+             "\\node_modules\\", "\\.git\\", "\\site-packages\\", "\\winsxs\\", "\\temp\\", "\\cache")
+
+    def score(p):
+        pf = fold_text(p)
+        name = os.path.basename(pf.rstrip("\\"))
+        stem = os.path.splitext(name)[0]
+        s = 0
+        if stem == qf or name == qf:
+            s -= 300
+        elif name.startswith(qf):
+            s -= 200
+        elif qf in name:
+            s -= 100
+        if pf.startswith(home):
+            s -= 60
+        if any(n in pf for n in noisy):
+            s += 150
+        s += pf.count("\\") * 4
+        return s
+
+    uniq = list(dict.fromkeys(p for p in paths if p))
+    return sorted(uniq, key=score)[:limit]
+
+
 # ── App categories (Apps menu headings) ──────────────────────────────────────
 # Ordered: the first category whose pattern matches wins. Matched against the app name
 # first, then against its Start Menu folder + target exe + Store AppID. Turkish names

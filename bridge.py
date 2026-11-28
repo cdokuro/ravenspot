@@ -1796,8 +1796,25 @@ class Shell(QObject):
             except Exception:
                 pass
 
-        # 3. Windows fallback
-        if IS_WINDOWS:
+        # 3. Windows: Everything (voidtools) over its IPC — whole-disk results in ~10 ms
+        ev_answered = False
+        if IS_WINDOWS and wp and hasattr(wp, "everything_search"):
+            try:
+                ev = wp.everything_search(pattern, 300)
+            except Exception as e:
+                ev = None
+                log(f"everything search error: {e!r}")
+            if ev is not None:
+                ev_answered = True
+                for path in wp.rank_file_results(ev, pattern, limit):
+                    if path not in seen:
+                        seen.add(path)
+                        results.append(path)
+            elif wp.everything_available():
+                log("everything is running but did not answer; using fallback search")
+
+        # 4. Windows fallback (es.exe, then walking the user folders)
+        if IS_WINDOWS and not results and not ev_answered:
             es_exe = shutil.which("es.exe") or shutil.which("es")
             if es_exe:
                 try:
@@ -1921,6 +1938,34 @@ class Shell(QObject):
                 })
             except Exception:
                 pass
+
+        # Everything yoksa/kapalıysa: sonuçların altına kurulum/başlatma önerisi
+        if (IS_WINDOWS and wp and not ev_answered and hasattr(wp, "everything_exe_path")
+                and not wp.everything_available()):
+            try:
+                ev_exe = wp.everything_exe_path()
+            except Exception:
+                ev_exe = ""
+            if ev_exe:
+                hint_name = "Start Everything for instant whole-disk search"
+                hint_dir = "Everything is installed but not running · Enter to start it"
+                hint_target = ev_exe
+            else:
+                hint_name = "Install Everything for better, instant search results"
+                hint_dir = ("Only your user folders were searched · free from voidtools.com, "
+                            "RavenSpot uses it automatically")
+                hint_target = wp.EVERYTHING_URL
+            items.append({
+                "name": hint_name,
+                "path": hint_target,
+                "dir": hint_dir,
+                "isDir": False,
+                "isHint": True,
+                "size": "",
+                "date": "",
+                "icon": "󰍉",
+                "iconName": "system-search",
+            })
 
         return json.dumps(items)
 
