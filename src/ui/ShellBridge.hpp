@@ -12,6 +12,7 @@
 #include "pc/EmojiIndex.hpp"
 
 class QProcess;
+class QNetworkAccessManager;
 
 class QQuickWindow;
 
@@ -44,6 +45,8 @@ public:
     void setThemeManager(ThemeManager *themeMgr);
     void setAudioEngine(AudioEngine *audioEngine);
     void setAppIndexer(AppIndexer *indexer);
+    // Açılıştan 8 sn sonra ve her 2 saatte bir GitHub sürüm kontrolü (RAVENSPOT_TESTING=1 ise kapalı)
+    void startAppUpdateChecks();
 
     [[nodiscard]] bool startHidden() const noexcept { return m_startHidden; }
     [[nodiscard]] bool isWindows() const noexcept { return false; }
@@ -57,6 +60,10 @@ signals:
     void showRequested();
     void hideRequested();
     void reloadRequested();
+    // Uygulama dizinleri değişince (kur/kaldır) QML yalnızca uygulama listesini yeniler
+    void appsChanged();
+    // GitHub'da daha yeni RavenSpot sürümü bulundu (sürüm, bağlantı)
+    void appUpdateAvailable(const QString &version, const QString &url);
 
     // UI Updates
     void themeChanged();
@@ -212,6 +219,8 @@ public slots:
     Q_INVOKABLE QVariantMap getSysMonitorInfo() const;
     Q_INVOKABLE QVariantMap getUpdateInfo() const;
     Q_INVOKABLE void launchUpdate();
+    // GitHub sürüm kontrolü (async). manual=true: güncelse de bildirim gösterir
+    Q_INVOKABLE void checkAppUpdate(bool manual = false);
     Q_INVOKABLE void openSystemMonitor(const QString &section = QStringLiteral("overview"));
 
 private Q_SLOTS:
@@ -241,6 +250,19 @@ private:
     bool m_sleepInhibited{false};
     QString m_powerProfile{QStringLiteral("balanced")};
     QTimer m_telemetryTimer;
+
+    // GitHub sürüm kontrolü durumu
+    void finishAppUpdateCheck(bool manual);
+    QNetworkAccessManager *m_net{nullptr};
+    QTimer m_updateCheckTimer;
+    int m_updatePending{0};
+    bool m_updateManual{false};
+    QString m_updateRemoteVer;
+    QString m_updateRemoteUrl;
+    bool m_appUpdateAvailable{false};
+    QString m_appUpdateVersion;
+    QString m_appUpdateUrl{QStringLiteral("https://github.com/cdokuro/ravenspot/releases")};
+    QString m_appUpdateNotified;
 
     // CPU measurement state
     unsigned long long m_lastTotalUser{0};

@@ -6,6 +6,11 @@
 QT += core gui quick qml dbus multimedia network
 CONFIG += c++20 release link_pkgconfig
 
+# Tek sürüm kaynağı: depo kökündeki VERSION dosyası (bridge.py __version__ ile aynı tutulur)
+RS_APP_VERSION = $$cat($$PWD/VERSION)
+isEmpty(RS_APP_VERSION): RS_APP_VERSION = 0.0.0
+DEFINES += RAVENSPOT_VERSION=\\\"$$RS_APP_VERSION\\\"
+
 # FreeDesktop & KDE Frameworks integration
 PKGCONFIG += KF6WindowSystem wayland-client
 

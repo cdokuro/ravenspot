@@ -35,7 +35,10 @@
 
 namespace {
 
-constexpr const char* VERSION_STRING = "0.3.0";
+#ifndef RAVENSPOT_VERSION
+#define RAVENSPOT_VERSION "0.0.0"
+#endif
+constexpr const char* VERSION_STRING = RAVENSPOT_VERSION;
 
 void printHelp() {
     std::cout << "RavenSpot Desktop Launcher v" << VERSION_STRING << "\n\n"
@@ -181,7 +184,7 @@ int main(int argc, char *argv[]) {
         if (previousHandler) previousHandler(type, ctx, msg);
     });
     QGuiApplication::setApplicationName(QStringLiteral("ravenspot"));
-    QGuiApplication::setApplicationVersion(QStringLiteral("0.3.0"));
+    QGuiApplication::setApplicationVersion(QStringLiteral(RAVENSPOT_VERSION));
     QGuiApplication::setOrganizationName(QStringLiteral("CachyOS"));
     QGuiApplication::setOrganizationDomain(QStringLiteral("cachyos.org"));
     QGuiApplication::setDesktopFileName(QStringLiteral("ravenspot"));
@@ -204,6 +207,7 @@ int main(int argc, char *argv[]) {
     // Olay döngüsü başladıktan kısa süre sonra sesleri ısıt (yapıcıda değil: açılışı geciktirmesin)
     QTimer::singleShot(250, audioEngine.get(), &ravenspot::AudioEngine::warmUp);
     shellBridge->setAppIndexer(appIndexer.get());
+    shellBridge->startAppUpdateChecks();
 
     auto *appIconProvider = new ravenspot::AppIconProvider();
     auto *themeIconProvider = new ravenspot::ThemeIconProvider();

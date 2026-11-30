@@ -38,6 +38,9 @@
 #include "pc/ColorPick.hpp"
 #include <QDBusArgument>
 #include <QRandomGenerator>
+#include <QNetworkAccessManager>
+#include <QNetworkRequest>
+#include <QNetworkReply>
 
 namespace ravenspot {
 
@@ -111,7 +114,12 @@ ShellBridge::~ShellBridge() {
 }
 
 void ShellBridge::setAppIndexer(AppIndexer *indexer) {
+    if (m_appIndexer) disconnect(m_appIndexer, nullptr, this, nullptr);
     m_appIndexer = indexer;
+    if (m_appIndexer) {
+        // Kur/kaldır sonrası AppIndexer (inotify + debounce) yeniden tarar -> QML yalnızca uygulamaları tazeler
+        connect(m_appIndexer, &AppIndexer::indexUpdated, this, &ShellBridge::appsChanged);
+    }
 }
 
 void ShellBridge::setLayerShellWindow(LayerShellWindow *window) {
@@ -142,8 +150,111 @@ void ShellBridge::setAudioEngine(AudioEngine *audioEngine) {
     }
 }
 
+#ifndef RAVENSPOT_VERSION
+#define RAVENSPOT_VERSION "0.0.0"
+#endif
+
 QString ShellBridge::version() const {
-    return QStringLiteral("0.3.0");
+    return QStringLiteral(RAVENSPOT_VERSION);
+}
+
+namespace {
+// "v1.2.3" / "1.2.3-beta" -> (1,2,3); geçersizse boş
+QList<int> parseSemver(const QString &s) {
+    static const QRegularExpression re(QStringLiteral("(\\d+)\\.(\\d+)\\.(\\d+)"));
+    const auto m = re.match(s);
+    if (!m.hasMatch()) return {};
+    return {m.captured(1).toInt(), m.captured(2).toInt(), m.captured(3).toInt()};
+}
+bool semverNewer(const QString &a, const QString &b) { // a > b ?
+    const auto ta = parseSemver(a), tb = parseSemver(b);
+    if (ta.isEmpty()) return false;
+    if (tb.isEmpty()) return true;
+    return std::lexicographical_compare(tb.begin(), tb.end(), ta.begin(), ta.end());
+}
+} // namespace
+
+void ShellBridge::startAppUpdateChecks() {
+    if (qEnvironmentVariable("RAVENSPOT_TESTING") == QLatin1String("1")) return;
+    QTimer::singleShot(8000, this, [this]() { checkAppUpdate(false); });
+    m_updateCheckTimer.setInterval(2 * 60 * 60 * 1000);
+    connect(&m_updateCheckTimer, &QTimer::timeout, this, [this]() { checkAppUpdate(false); });
+    m_updateCheckTimer.start();
+}
+
+void ShellBridge::checkAppUpdate(bool manual) {
+    // Windows (bridge.py) ile aynı kaynaklar: son GitHub Release etiketi + main'deki sürüm dosyaları; en büyüğü alınır
+    if (m_updatePending > 0) { m_updateManual = m_updateManual || manual; return; }
+    if (!m_net) m_net = new QNetworkAccessManager(this);
+    m_updateManual = manual;
+    m_updateRemoteVer.clear();
+    m_updateRemoteUrl = QStringLiteral("https://github.com/cdokuro/ravenspot");
+
+    const QByteArray ua = QByteArrayLiteral("RavenSpot/") + QByteArray(RAVENSPOT_VERSION);
+    struct Src { QString url; int kind; }; // 0=release JSON, 1=bridge.py başı, 2=VERSION
+    const Src sources[] = {
+        {QStringLiteral("https://api.github.com/repos/cdokuro/ravenspot/releases/latest"), 0},
+        {QStringLiteral("https://raw.githubusercontent.com/cdokuro/ravenspot/main/bridge.py"), 1},
+        {QStringLiteral("https://raw.githubusercontent.com/cdokuro/ravenspot/main/VERSION"), 2},
+    };
+    m_updatePending = 3;
+    for (const auto &src : sources) {
+        QNetworkRequest req{QUrl(src.url)};
+        req.setRawHeader("User-Agent", ua);
+        if (src.kind == 0) req.setRawHeader("Accept", "application/vnd.github+json");
+        if (src.kind == 1) req.setRawHeader("Range", "bytes=0-2047");
+        req.setTransferTimeout(8000);
+        QNetworkReply *reply = m_net->get(req);
+        const int kind = src.kind;
+        connect(reply, &QNetworkReply::finished, this, [this, reply, kind]() {
+            reply->deleteLater();
+            if (reply->error() == QNetworkReply::NoError) {
+                const QByteArray body = reply->readAll();
+                QString cand, url;
+                if (kind == 0) {
+                    const QJsonObject rel = QJsonDocument::fromJson(body).object();
+                    cand = rel.value(QStringLiteral("tag_name")).toString();
+                    while (cand.startsWith(QLatin1Char('v')) || cand.startsWith(QLatin1Char('V'))) cand.remove(0, 1);
+                    url = rel.value(QStringLiteral("html_url")).toString();
+                } else if (kind == 1) {
+                    static const QRegularExpression re(QStringLiteral("^__version__\\s*=\\s*[\"']([^\"']+)[\"']"),
+                                                       QRegularExpression::MultilineOption);
+                    const auto m = re.match(QString::fromUtf8(body.left(2048)));
+                    if (m.hasMatch()) cand = m.captured(1).trimmed();
+                } else {
+                    cand = QString::fromUtf8(body).trimmed();
+                }
+                if (!parseSemver(cand).isEmpty() && semverNewer(cand, m_updateRemoteVer)) {
+                    m_updateRemoteVer = cand;
+                    m_updateRemoteUrl = url.isEmpty() ? QStringLiteral("https://github.com/cdokuro/ravenspot") : url;
+                }
+            }
+            if (--m_updatePending == 0) finishAppUpdateCheck(m_updateManual);
+        });
+    }
+}
+
+void ShellBridge::finishAppUpdateCheck(bool manual) {
+    const QString cur = version();
+    const bool newer = semverNewer(m_updateRemoteVer, cur);
+    m_appUpdateAvailable = newer;
+    m_appUpdateVersion = newer ? m_updateRemoteVer : QString();
+    m_appUpdateUrl = m_updateRemoteUrl;
+    if (newer && (manual || m_appUpdateNotified != m_updateRemoteVer)) {
+        m_appUpdateNotified = m_updateRemoteVer;
+        emit appUpdateAvailable(m_updateRemoteVer, m_updateRemoteUrl);
+        QProcess::startDetached(QStringLiteral("notify-send"), {
+            QStringLiteral("-a"), QStringLiteral("RavenSpot"),
+            QStringLiteral("-i"), QStringLiteral("system-software-update"),
+            QStringLiteral("RavenSpot v%1 Mevcut!").arg(m_updateRemoteVer),
+            QStringLiteral("GitHub'da yeni sürüm yayınlandı (mevcut: v%1).").arg(cur)});
+    } else if (manual && !newer) {
+        QProcess::startDetached(QStringLiteral("notify-send"), {
+            QStringLiteral("-a"), QStringLiteral("RavenSpot"),
+            QStringLiteral("-i"), QStringLiteral("system-software-update"),
+            QStringLiteral("RavenSpot Güncel"),
+            QStringLiteral("Mevcut sürüm v%1 en güncel sürüm.").arg(cur)});
+    }
 }
 
 // ── 1. Window & Lifecycle ──────────────────────────────────
@@ -1591,6 +1702,18 @@ QVariantMap ShellBridge::getSysMonitorInfo() const {
 }
 
 QVariantMap ShellBridge::getUpdateInfo() const {
+    // Yeni RavenSpot sürümü sistem güncellemesinden önce gelir (bridge.py ile aynı alanlar)
+    if (m_appUpdateAvailable && !m_appUpdateVersion.isEmpty()) {
+        QVariantMap m;
+        m[QStringLiteral("has_updates")] = true;
+        m[QStringLiteral("count")] = 1;
+        m[QStringLiteral("label")] = QStringLiteral("v%1 Yeni").arg(m_appUpdateVersion);
+        m[QStringLiteral("app_update")] = true;
+        m[QStringLiteral("url")] = m_appUpdateUrl;
+        m[QStringLiteral("icon_path")] = QStringLiteral("image://themeicon/system-software-update");
+        m[QStringLiteral("tooltip")] = QStringLiteral("RavenSpot v%1 mevcut (mevcut: v%2) — GitHub'da aç").arg(m_appUpdateVersion, version());
+        return m;
+    }
     const QString stateDir = QDir::homePath() + QStringLiteral("/.local/state/arch-update");
     const QString trayFile = stateDir + QStringLiteral("/tray_icon");
     const QString updatesFile = stateDir + QStringLiteral("/last_updates_check");
@@ -1659,6 +1782,10 @@ QVariantMap ShellBridge::getUpdateInfo() const {
 }
 
 void ShellBridge::launchUpdate() {
+    if (m_appUpdateAvailable && !m_appUpdateUrl.isEmpty()) {
+        QDesktopServices::openUrl(QUrl(m_appUpdateUrl));
+        return;
+    }
     runInTerminal(QStringLiteral("cachy-update || yay -Syu || sudo pacman -Syu"));
 }
 
