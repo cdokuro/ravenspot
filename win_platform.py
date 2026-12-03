@@ -221,6 +221,30 @@ def release_win_masked(win_vk=0x5B):
     ])
 
 
+def replay_win_chord(win_vk, key_vk, key_scan=0, key_extended=False):
+    """Replay a held (swallowed) Win key-down followed by the chord key's key-down.
+
+    Returns False when Windows or a game's anti-cheat refuses synthetic input."""
+    if not IS_WINDOWS:
+        return False
+    KEYEVENTF_EXTENDEDKEY = 0x0001
+    try:
+        INPUT_KEYBOARD = 1
+        arr = (_INPUT * 2)()
+        for i, (vk, scan, flg) in enumerate((
+                (int(win_vk), 0, KEYEVENTF_EXTENDEDKEY),
+                (int(key_vk), int(key_scan) & 0xFFFF, KEYEVENTF_EXTENDEDKEY if key_extended else 0))):
+            arr[i].type = INPUT_KEYBOARD
+            arr[i].union.ki.wVk = vk
+            arr[i].union.ki.wScan = scan
+            arr[i].union.ki.dwFlags = flg
+            arr[i].union.ki.time = 0
+            arr[i].union.ki.dwExtraInfo = RAVENSPOT_SYNTHETIC_TAG
+        return ctypes.windll.user32.SendInput(2, arr, ctypes.sizeof(_INPUT)) == 2
+    except Exception:
+        return False
+
+
 def trigger_windows_start_menu():
     """Open Windows' classic Start Menu cleanly (invoked when user presses Alt+Space)."""
     if not IS_WINDOWS:

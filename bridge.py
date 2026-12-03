@@ -238,50 +238,50 @@ if not IS_WINDOWS:
     if not os.path.exists(USER_MENU_PATH) and os.path.exists(os.path.join(LEGACY_CONFIG_DIR, "menu.jsonc")):
         USER_MENU_PATH = os.path.join(LEGACY_CONFIG_DIR, "menu.jsonc")
 
-class SoloWinKeyState:
-    """Minimal state machine detecting a solo Windows-key tap without inspecting other keys.
+class WinKeyGate:
+    """Decides what the low-level hook does with each key so a solo Win tap never reaches Explorer.
 
-    Tracks ONLY whether VK_LWIN/VK_RWIN is currently held and a boolean indicating whether any
-    other physical key was pressed during that hold (Win+E, Win+D, Win+L, Win+Shift+S, etc.).
+    The Win key-down is swallowed up front. A solo tap (Win down -> Win up, nothing in between)
+    is swallowed completely, so Explorer never sees it and the Start Menu cannot open. This path
+    needs no synthetic input, so it keeps working while games whose anti-cheat blocks SendInput
+    are in the foreground. When another key arrives while Win is held (Win+E, Ctrl+Win+Right,
+    Win+Shift+S ...), the caller replays Win-down followed by that key so the OS handles the chord.
     """
 
     VK_LWIN = 0x5B
     VK_RWIN = 0x5C
+    PASS, SWALLOW, SOLO_TAP, CHORD = "pass", "swallow", "solo", "chord"
 
-    def __init__(self, stale_timeout_sec=4.0):
-        self._win_down_vk = 0
-        self._chord_used = False
-        self._down_ts = 0.0
-        self._stale_timeout = float(stale_timeout_sec)
+    def __init__(self):
+        self.held_vk = 0
+        self.chord = False
 
     def reset(self):
-        self._win_down_vk = 0
-        self._chord_used = False
-        self._down_ts = 0.0
+        self.held_vk = 0
+        self.chord = False
 
-    def on_key_event(self, vk: int, is_keydown: bool, is_injected: bool, now: float) -> bool:
-        """Process a low-level keyboard event. Returns True iff a solo Win-key tap just completed."""
+    def on_key(self, vk: int, is_keydown: bool, is_injected: bool) -> str:
         if is_injected:
-            return False
+            return self.PASS
         if vk in (self.VK_LWIN, self.VK_RWIN):
             if is_keydown:
-                if self._win_down_vk == 0 or (now - self._down_ts) > self._stale_timeout:
-                    self._win_down_vk = vk
-                    self._chord_used = False
-                    self._down_ts = now
-                return False
-            # keyup
-            if self._win_down_vk == vk:
-                solo = not self._chord_used
-                self.reset()
-                return solo
-            if self._win_down_vk and (now - self._down_ts) > self._stale_timeout:
-                self.reset()
-            return False
-        # Non-Win key: if Win is held, mark chord so OS handles Win+<key> natively
-        if is_keydown and self._win_down_vk:
-            self._chord_used = True
-        return False
+                if self.held_vk == 0:
+                    self.held_vk = vk
+                    self.chord = False
+                    return self.SWALLOW
+                if vk == self.held_vk:
+                    # auto-repeat while held: Explorer must not see it before a chord replays Win-down
+                    return self.PASS if self.chord else self.SWALLOW
+                return self.PASS
+            if vk != self.held_vk:
+                return self.PASS
+            solo = not self.chord
+            self.reset()
+            return self.SOLO_TAP if solo else self.PASS
+        if self.held_vk and is_keydown and not self.chord:
+            self.chord = True
+            return self.CHORD
+        return self.PASS
 
 
 class Win32HotkeyThread(QThread):
@@ -359,8 +359,10 @@ class Win32HotkeyThread(QThread):
         except Exception:
             pass
 
-        win_state = SoloWinKeyState()
+        gate = WinKeyGate()
         hook_handle = None
+        LLKHF_EXTENDED = 0x01
+        VK_L = 0x4C
 
         def _ll_keyboard_proc(nCode, wParam, lParam):
             if nCode >= 0 and lParam:
@@ -368,28 +370,29 @@ class Win32HotkeyThread(QThread):
                     kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                     is_inj = bool(kb.flags & LLKHF_INJECTED) or (kb.dwExtraInfo == SYNTH_TAG)
                     vk = int(kb.vkCode)
-                    if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                        first_win_press = (
-                            not is_inj
-                            and vk in (SoloWinKeyState.VK_LWIN, SoloWinKeyState.VK_RWIN)
-                            and win_state._win_down_vk == 0
-                        )
-                        win_state.on_key_event(vk, True, is_inj, time.monotonic())
-                        if first_win_press and wp and hasattr(wp, "inject_win_chord_mask"):
-                            # Inject mask right after Win-down (SendInput from inside the hook is queued
-                            # AFTER the current event). Explorer then sees Win+<mask> as a chord and
-                            # never opens the Start Menu on release. Injecting at key-up was too late.
-                            wp.inject_win_chord_mask()
-                    elif wParam in (WM_KEYUP, WM_SYSKEYUP):
-                        if win_state.on_key_event(vk, False, is_inj, time.monotonic()):
-                            # Swallow the real Win key-up and replay it ourselves AFTER a mask key,
-                            # so Explorer sees Win+<mask> (a chord) and never opens the Start Menu.
-                            swallowed = False
-                            if wp and hasattr(wp, "release_win_masked"):
-                                swallowed = bool(wp.release_win_masked(vk))
+                    down = wParam in (WM_KEYDOWN, WM_SYSKEYDOWN)
+                    if down or wParam in (WM_KEYUP, WM_SYSKEYUP):
+                        held = gate.held_vk
+                        action = gate.on_key(vk, down, is_inj)
+                        if action == WinKeyGate.SWALLOW:
+                            return 1
+                        if action == WinKeyGate.SOLO_TAP:
+                            # Explorer never saw this Win press, so no Start Menu and no stuck key.
                             self.hotkeyTriggered.emit()
-                            if swallowed:
+                            return 1
+                        if action == WinKeyGate.CHORD:
+                            if vk == VK_L and wp and hasattr(wp, "lock_workstation"):
+                                # Win+L: lock directly (synthetic Win+L is not honoured everywhere)
+                                gate.reset()
+                                wp.lock_workstation()
                                 return 1
+                            # SendInput from inside the hook is queued AFTER the current event, so
+                            # swallow this key and replay Win-down + key in the right order.
+                            if wp and hasattr(wp, "replay_win_chord") and wp.replay_win_chord(
+                                    held, vk, int(kb.scanCode), bool(kb.flags & LLKHF_EXTENDED)):
+                                return 1
+                            # Synthetic input blocked (e.g. game anti-cheat): the key still goes
+                            # through, only the Win+<key> shortcut is lost.
                 except Exception:
                     pass
             return user32.CallNextHookEx(hook_handle, nCode, wParam, lParam)
