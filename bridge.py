@@ -900,11 +900,11 @@ class Shell(QObject):
             if IS_WINDOWS and wp and self._win is not None:
                 try:
                     hwnd = int(self._win.winId())
-                    wp.force_foreground_window(hwnd)
-                    QTimer.singleShot(20, lambda h=hwnd: (
-                        wp.force_foreground_window(h)
-                        if ctypes.windll.user32.GetForegroundWindow() != h else None
-                    ))
+                    # AttachThreadInput + SetForegroundWindow wait on the foreground app's thread
+                    # (40 ms here, much longer when a busy game is in front). Doing it on the GUI
+                    # thread delayed the first frame and the open animation jumped and stuttered.
+                    threading.Thread(target=self._bring_to_front, args=(hwnd,),
+                                     name="RavenSpotActivate", daemon=True).start()
                 except Exception:
                     pass
             if self._win_lhm is not None:
@@ -920,6 +920,16 @@ class Shell(QObject):
                 self._win_lhm.set_active(False)
             # No working-set trim here: it made every next open page ~10k pages back in from
             # disk (slow, frozen or half-drawn opening). Windows trims on its own under pressure.
+
+    @staticmethod
+    def _bring_to_front(hwnd):
+        try:
+            wp.force_foreground_window(hwnd)
+            time.sleep(0.02)
+            if ctypes.windll.user32.GetForegroundWindow() != hwnd:
+                wp.force_foreground_window(hwnd)
+        except Exception:
+            pass
 
     @Slot()
     def toggleMenu(self):
@@ -3901,6 +3911,22 @@ def main():
     if IS_WINDOWS and not start_hidden:
         shell.centerWindowOnActiveScreen(engine.rootObjects()[0])
         shell.onMenuVisibilityChanged(True)
+    elif IS_WINDOWS:
+        root_win = engine.rootObjects()[0]
+
+        def _warm_up_end():
+            if not root_win.property("opened"):      # user opened it meanwhile: leave it alone
+                root_win.setVisible(False)
+
+        def _warm_up():
+            # Tool windows are shown without activation, so this never steals focus.
+            if root_win.isVisible() or root_win.property("opened"):
+                return
+            root_win.setPosition(-30000, -30000)
+            root_win.setVisible(True)
+            QTimer.singleShot(400, _warm_up_end)
+
+        QTimer.singleShot(1500, _warm_up)
 
     ret = app.exec()
     server.close()
