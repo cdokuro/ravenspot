@@ -290,13 +290,34 @@ class Win32HotkeyThread(QThread):
     hotkeyWarning = Signal(str)
     outsideClick = Signal()
 
+    # Thread message asking the hook thread to install/remove the mouse hook (WM_APP + 0x52)
+    WM_MOUSE_HOOK_SYNC = 0x8000 + 0x52
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        # HWND of the open RavenSpot window (0 while hidden); set from the GUI thread.
-        self.menu_hwnd = 0
+        self._menu_hwnd = 0
         self._running = False
         self._thread_id = None
         self._ready = threading.Event()
+
+    @property
+    def menu_hwnd(self):
+        """HWND of the open RavenSpot window (0 while hidden); set from the GUI thread."""
+        return self._menu_hwnd
+
+    @menu_hwnd.setter
+    def menu_hwnd(self, hwnd):
+        hwnd = int(hwnd or 0)
+        changed = bool(hwnd) != bool(self._menu_hwnd)
+        self._menu_hwnd = hwnd
+        # The low-level mouse hook lives only while the menu is open: a global WH_MOUSE_LL hook
+        # in Python routes every mouse event (8000/s on an 8 kHz mouse) through this process and
+        # the GIL, which stutters the cursor system-wide whenever the GUI thread is busy.
+        if changed and IS_WINDOWS and self._thread_id:
+            try:
+                ctypes.windll.user32.PostThreadMessageW(self._thread_id, self.WM_MOUSE_HOOK_SYNC, 0, 0)
+            except Exception:
+                pass
 
     def run(self):
         if not IS_WINDOWS:
@@ -420,7 +441,7 @@ class Win32HotkeyThread(QThread):
 
         user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         user32.GetWindowRect.restype = wintypes.BOOL
-        mouse_handle = None
+        mouse_state = {"handle": None}
 
         def _ll_mouse_proc(nCode, wParam, lParam):
             if nCode >= 0 and lParam and wParam in MOUSE_DOWN_MSGS:
@@ -432,17 +453,28 @@ class Win32HotkeyThread(QThread):
                         if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
                             x, y = ms.pt.x, ms.pt.y
                             if not (rc.left <= x < rc.right and rc.top <= y < rc.bottom):
-                                self.menu_hwnd = 0  # one hide per open
+                                self.menu_hwnd = 0  # one hide per open (also removes the hook)
                                 self.outsideClick.emit()
                     except Exception:
                         pass
-            return user32.CallNextHookEx(mouse_handle, nCode, wParam, lParam)
+            return user32.CallNextHookEx(mouse_state["handle"], nCode, wParam, lParam)
 
         mouse_cb = HOOKPROC(_ll_mouse_proc)
-        try:
-            mouse_handle = user32.SetWindowsHookExW(WH_MOUSE_LL, mouse_cb, None, 0)
-        except Exception:
-            mouse_handle = None
+
+        def _sync_mouse_hook():
+            want = bool(self._menu_hwnd) and self._running
+            handle = mouse_state["handle"]
+            if want and not handle:
+                try:
+                    mouse_state["handle"] = user32.SetWindowsHookExW(WH_MOUSE_LL, mouse_cb, None, 0) or None
+                except Exception:
+                    mouse_state["handle"] = None
+            elif not want and handle:
+                try:
+                    user32.UnhookWindowsHookEx(handle)
+                except Exception:
+                    pass
+                mouse_state["handle"] = None
 
         # id 1: Alt + Space -> open Windows classic Start Menu (swapped with Win key)
         ok_alt_space = False
@@ -452,6 +484,7 @@ class Win32HotkeyThread(QThread):
             pass
 
         self._ready.set()
+        _sync_mouse_hook()   # menu may already be open (non-daemon start)
         if not hook_handle:
             self.hotkeyWarning.emit("Could not bind Windows key hook; falling back to tray click.")
 
@@ -460,6 +493,9 @@ class Win32HotkeyThread(QThread):
                 ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if ret <= 0:
                     break
+                if msg.message == self.WM_MOUSE_HOOK_SYNC:
+                    _sync_mouse_hook()
+                    continue
                 if msg.message == WM_HOTKEY and msg.wParam == 1:
                     if wp and hasattr(wp, "trigger_windows_start_menu"):
                         wp.trigger_windows_start_menu()
@@ -474,8 +510,9 @@ class Win32HotkeyThread(QThread):
             except Exception:
                 pass
             try:
-                if mouse_handle:
-                    user32.UnhookWindowsHookEx(mouse_handle)
+                if mouse_state["handle"]:
+                    user32.UnhookWindowsHookEx(mouse_state["handle"])
+                    mouse_state["handle"] = None
             except Exception:
                 pass
             try:
@@ -637,11 +674,6 @@ class Shell(QObject):
         self._app_watcher = None
         self._linux_fs_watcher = None
         self._linux_app_debounce = None
-        self._trim_timer = QTimer(self)
-        self._trim_timer.setSingleShot(True)
-        self._trim_timer.setInterval(250)
-        if IS_WINDOWS and wp and hasattr(wp, "trim_working_set"):
-            self._trim_timer.timeout.connect(wp.trim_working_set)
         self._start_app_watcher()
         self._refresh_async_status()
         if os.environ.get("RAVENSPOT_TESTING") != "1":
@@ -863,7 +895,6 @@ class Shell(QObject):
                     hwnd_now = 0
             hk.menu_hwnd = hwnd_now
         if visible:
-            self._trim_timer.stop()
             if IS_WINDOWS and self._apps_cache is not None:
                 self._rescan_apps_on_open()
             if IS_WINDOWS and wp and self._win is not None:
@@ -887,8 +918,8 @@ class Shell(QObject):
                 self._telemetry_timer.stop()
             if self._win_lhm is not None:
                 self._win_lhm.set_active(False)
-            if IS_WINDOWS:
-                self._trim_timer.start()
+            # No working-set trim here: it made every next open page ~10k pages back in from
+            # disk (slow, frozen or half-drawn opening). Windows trims on its own under pressure.
 
     @Slot()
     def toggleMenu(self):
