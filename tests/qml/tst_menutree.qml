@@ -66,7 +66,7 @@ TestCase {
 
     function test_powerOrderedLeastToMostDestructive() {
         compare(childrenOf("system"), ["system.lock", "system.suspend", "system.hibernate",
-                                       "system.logout", "system.save_session", "system.reboot", "system.shutdown"])
+                                       "system.logout", "system.save_session", "system.reboot", "system.bios", "system.shutdown"])
     }
 
     function test_appsAllFirstThenAlphabetical() {
