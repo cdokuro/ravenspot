@@ -65,6 +65,7 @@ HEADERS += \
     src/search/AppClassify.hpp \
     src/ui/IconAlias.hpp \
     src/pc/AudioDevices.hpp \
+    src/pc/SysStats.hpp \
     src/pc/ColorPick.hpp \
     src/search/CalcConverter.hpp \
     src/run/CommandAnalyzer.hpp \
@@ -92,6 +93,7 @@ SOURCES += \
     src/search/AppClassify.cpp \
     src/ui/IconAlias.cpp \
     src/pc/AudioDevices.cpp \
+    src/pc/SysStats.cpp \
     src/pc/ColorPick.cpp \
     src/search/CalcConverter.cpp \
     src/run/CommandAnalyzer.cpp \

@@ -35,6 +35,7 @@
 #include <malloc.h>
 #include <algorithm>
 #include "pc/AudioDevices.hpp"
+#include "pc/SysStats.hpp"
 #include "pc/ColorPick.hpp"
 #include <QDBusArgument>
 #include <QRandomGenerator>
@@ -1637,30 +1638,13 @@ QVariantMap ShellBridge::getSysMonitorInfo() const {
     map[QStringLiteral("temp")] = QStringLiteral("--");
     map[QStringLiteral("uptime")] = QStringLiteral("--");
 
-    // RAM calculation via /proc/meminfo
-    QFile memFile(QStringLiteral("/proc/meminfo"));
-    if (memFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        unsigned long long totalMem = 0;
-        unsigned long long availMem = 0;
-        while (!memFile.atEnd()) {
-            const QByteArray line = memFile.readLine();
-            if (line.startsWith("MemTotal:")) {
-                const auto parts = line.simplified().split(' ');
-                if (parts.size() >= 2) totalMem = parts[1].toULongLong();
-            } else if (line.startsWith("MemAvailable:")) {
-                const auto parts = line.simplified().split(' ');
-                if (parts.size() >= 2) availMem = parts[1].toULongLong();
-            }
-        }
-        memFile.close();
-        if (totalMem > 0) {
-            const unsigned long long usedMem = totalMem > availMem ? totalMem - availMem : 0;
-            const int ramPct = static_cast<int>((usedMem * 100) / totalMem);
-            map[QStringLiteral("ram_pct")] = ramPct;
-            map[QStringLiteral("ram_text")] = QStringLiteral("%1 / %2 GB")
-                .arg(usedMem / (1024.0 * 1024.0), 0, 'f', 1)
-                .arg(totalMem / (1024.0 * 1024.0), 0, 'f', 1);
-        }
+    // RAM: /proc/meminfo (pc::readMemUsage; eski atEnd döngüsü /proc'ta hiç okumuyordu)
+    const pc::MemUsage mem = pc::readMemUsage(QStringLiteral("/proc/meminfo"));
+    if (mem.totalKb > 0) {
+        map[QStringLiteral("ram_pct")] = mem.percent;
+        map[QStringLiteral("ram_text")] = QStringLiteral("%1 / %2 GB")
+            .arg(mem.usedKb / (1024.0 * 1024.0), 0, 'f', 1)
+            .arg(mem.totalKb / (1024.0 * 1024.0), 0, 'f', 1);
     }
 
     // Disk calculation via statvfs on "/"
@@ -1838,11 +1822,9 @@ void ShellBridge::updateTelemetry() {
     }
 
     // Try reading AMD/Intel GPU busy percent from sysfs
-    QFile gpuFile(QStringLiteral("/sys/class/drm/card0/device/gpu_busy_percent"));
-    if (gpuFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        m_lastGpuPercent = gpuFile.readLine().trimmed().toInt();
-        gpuFile.close();
-    }
+    // Kart card0 olmak zorunda değil (bu sistemde card1): tüm kartlarda ara
+    const int gpuBusy = pc::readGpuBusyPercent();
+    if (gpuBusy >= 0) m_lastGpuPercent = gpuBusy;
 
     const int vol = m_audioEngine ? m_audioEngine->volume() : 10;
     const bool muted = m_audioEngine ? m_audioEngine->isMuted() : false;
