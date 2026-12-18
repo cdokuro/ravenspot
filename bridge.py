@@ -330,6 +330,10 @@ class Win32HotkeyThread(QThread):
         if not user32 or not kernel32:
             self._ready.set()
             return
+        if wp:
+            # The hook must answer every key within LowLevelHooksTimeout even when a game
+            # saturates the CPU; a starved hook makes the Win tap feel late (or get dropped).
+            wp.boost_current_thread()
 
         MOD_ALT = 0x0001
         MOD_NOREPEAT = 0x4000
@@ -2869,7 +2873,11 @@ class Shell(QObject):
     @Slot(str, str)
     def setDefaultAudioDevice(self, kind, dev_id):
         if IS_WINDOWS and self._win_audio:
-            self._win_audio.set_default_device(kind, dev_id)
+            # Switching goes through the Windows audio service and can stall for a while
+            # when the system is busy; QML already shows the new choice, so do it off-thread.
+            self._win_audio.mark_default_cached(kind, dev_id)
+            threading.Thread(target=self._win_audio.set_default_device, args=(kind, dev_id),
+                             name="RavenSpotAudioDefault", daemon=True).start()
 
     @Slot(result="QVariantMap")
     def currentTheme(self):
@@ -3716,6 +3724,9 @@ def main():
         _mutex_handle, already_running = wp.acquire_single_instance_mutex()
         if already_running:
             sys.exit(0)
+    if IS_WINDOWS and wp and os.environ.get("RAVENSPOT_TESTING") != "1":
+        # Out of EcoQoS + ABOVE_NORMAL: the menu wakes up fast even behind a heavy game.
+        print(f"ravenspot: process tuning {wp.tune_process_for_responsiveness()}", flush=True)
 
     # ── Daemon Başlatma ──────────────────────────────────────────
     QApplication.setDesktopFileName("ravenspot")

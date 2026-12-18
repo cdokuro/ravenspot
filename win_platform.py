@@ -133,6 +133,61 @@ def trim_working_set():
         return False
 
 
+class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+    _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+
+
+def tune_process_for_responsiveness():
+    """Keep the launcher snappy while a heavy (fullscreen) app is in front.
+
+    Windows 11 puts background processes into EcoQoS ("efficiency mode"): they run on
+    efficiency cores at low clocks, so the first frames after the Win key arrive late
+    while a game owns the CPU. We opt out of execution-speed throttling and use the
+    ABOVE_NORMAL priority class. RavenSpot is idle while hidden, so this costs nothing;
+    it only wins when the menu actually has to wake up and draw.
+    Returns a dict of what was applied (for the log).
+    """
+    res = {"power_throttling_off": False, "priority": ""}
+    if not IS_WINDOWS:
+        return res
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        hproc = k32.GetCurrentProcess()
+        # ProcessPowerThrottling = 4, PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        st = _PROCESS_POWER_THROTTLING_STATE(1, 0x1, 0x0)
+        res["power_throttling_off"] = bool(k32.SetProcessInformation(
+            hproc, 4, ctypes.byref(st), ctypes.sizeof(st)))
+        # ABOVE_NORMAL_PRIORITY_CLASS = 0x8000 (not HIGH: never compete with the game itself)
+        k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.SetPriorityClass.restype = wintypes.BOOL
+        if k32.SetPriorityClass(hproc, 0x8000):
+            res["priority"] = "above_normal"
+    except Exception:
+        pass
+    return res
+
+
+def boost_current_thread(level=2):
+    """Raise the calling thread's priority (2 = THREAD_PRIORITY_HIGHEST).
+
+    Used for the keyboard-hook thread: it sleeps in GetMessage almost all the time but
+    must answer each key event within LowLevelHooksTimeout, even under full CPU load.
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentThread.restype = wintypes.HANDLE
+        k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        k32.SetThreadPriority.restype = wintypes.BOOL
+        return bool(k32.SetThreadPriority(k32.GetCurrentThread(), int(level)))
+    except Exception:
+        return False
+
+
 # ── Synthetic Hotkey Input Helpers (Solo Win -> RavenSpot, Alt+Space -> Start Menu) ──
 RAVENSPOT_SYNTHETIC_TAG = 0x52535054  # 'RSPT' marker ignored by our WH_KEYBOARD_LL hook
 
@@ -829,6 +884,8 @@ class WinAudioController:
 
     def __init__(self):
         self._pycaw_ok = False
+        self._dev_cache = {}  # kind -> (monotonic time, [device dicts])
+        self._dev_lock = threading.Lock()
         if IS_WINDOWS:
             try:
                 import pycaw  # noqa: F401
@@ -911,45 +968,92 @@ class WinAudioController:
             pass
         return False
 
-    def list_devices(self, kind="output"):
-        if not self._pycaw_ok:
-            return []
+    # PKEY_Device_FriendlyName / PKEY_Device_DeviceDesc
+    _PKEY_FMTID = "{a45c254e-df1c-4efd-8020-67d146a850e0}"
+
+    def _enum_active(self, kind):
+        """Active endpoints of one direction, reading only the name property.
+
+        The old path (AudioUtilities.GetAllDevices) walked every endpoint ever seen
+        (unplugged, disabled, not-present; 70+ on a typical gaming PC) and read *all*
+        properties of each one: ~450 ms per direction, on the GUI thread.
+        """
+        from comtypes import GUID
+        from pycaw.pycaw import AudioUtilities
+        from pycaw.api.mmdeviceapi.depend.structures import PROPERTYKEY
+        flow = 0 if kind == "output" else 1  # eRender / eCapture
+        enum = AudioUtilities.GetDeviceEnumerator()
+        default_id = ""
         try:
-            def _list():
-                from pycaw.pycaw import AudioUtilities, EDataFlow
-                flow = EDataFlow.eRender.value if kind == "output" else EDataFlow.eCapture.value
-                default_id = ""
+            default_id = enum.GetDefaultAudioEndpoint(flow, 1).GetId()  # eMultimedia
+        except Exception:
+            pass
+        coll = enum.EnumAudioEndpoints(flow, 1)  # DEVICE_STATE_ACTIVE
+        out = []
+        for i in range(coll.GetCount()):
+            try:
+                dev = coll.Item(i)
+                did = dev.GetId() or ""
+                name = ""
                 try:
-                    enum = AudioUtilities.GetDeviceEnumerator()
-                    def_dev = enum.GetDefaultAudioEndpoint(flow, 1)  # eMultimedia
-                    default_id = def_dev.GetId()
+                    store = dev.OpenPropertyStore(0)  # STGM_READ
+                    for pid in (14, 2):  # FriendlyName, then DeviceDesc
+                        pk = PROPERTYKEY()
+                        pk.fmtid = GUID(self._PKEY_FMTID)
+                        pk.pid = pid
+                        pv = store.GetValue(ctypes.byref(pk))
+                        try:
+                            val = pv.GetValue()
+                        finally:
+                            pv.clear()
+                        if isinstance(val, str) and val:
+                            name = val
+                            break
                 except Exception:
                     pass
-                all_devs = AudioUtilities.GetAllDevices()
-                out = []
-                for d in all_devs:
-                    try:
-                        st_val = getattr(d.state, "value", d.state)
-                        if st_val != 1:  # AudioDeviceState.Active == 1
-                            continue
-                        did = d.id or ""
-                        if kind == "output" and not did.startswith("{0.0.0."):
-                            continue
-                        if kind == "input" and not did.startswith("{0.0.1."):
-                            continue
-                        name = d.FriendlyName or did
-                        out.append({
-                            "id": did,
-                            "name": name,
-                            "isDefault": did == default_id,
-                        })
-                    except Exception:
-                        continue
-                out.sort(key=lambda x: (0 if x["isDefault"] else 1, fold_text(x["name"])))
-                return out
-            return self._with_com(_list)
-        except Exception:
+                out.append({"id": did, "name": name or did, "isDefault": did == default_id})
+            except Exception:
+                continue
+        out.sort(key=lambda x: (0 if x["isDefault"] else 1, fold_text(x["name"])))
+        return out
+
+    def list_devices(self, kind="output", max_age=None):
+        """Device list for the audio flyout.
+
+        max_age=None always enumerates (call it off the GUI thread). With a number, a
+        cached list younger than that many seconds is returned without touching COM.
+        """
+        if not self._pycaw_ok:
             return []
+        kind = "input" if kind == "input" else "output"
+        cache = self._dev_cache
+        if max_age is not None:
+            hit = cache.get(kind)
+            if hit and (time.monotonic() - hit[0]) <= max_age:
+                return [dict(d) for d in hit[1]]
+        with self._dev_lock:  # one enumeration at a time; others reuse its result
+            try:
+                out = self._with_com(lambda: self._enum_active(kind))
+            except Exception:
+                hit = cache.get(kind)
+                return [dict(d) for d in hit[1]] if hit else []
+            cache[kind] = (time.monotonic(), out)
+            return [dict(d) for d in out]
+
+    def cached_devices(self, kind="output"):
+        """Last known list (may be stale or empty); never touches COM."""
+        hit = self._dev_cache.get("input" if kind == "input" else "output")
+        return [dict(d) for d in hit[1]] if hit else []
+
+    def mark_default_cached(self, kind, dev_id):
+        """Update the cached default after a user choice, so the next open is instant and right."""
+        cache = self._dev_cache
+        kind = "input" if kind == "input" else "output"
+        hit = cache.get(kind)
+        if hit:
+            lst = [dict(d, isDefault=(d["id"] == dev_id)) for d in hit[1]]
+            lst.sort(key=lambda x: (0 if x["isDefault"] else 1, fold_text(x["name"])))
+            cache[kind] = (hit[0], lst)
 
     def set_default_device(self, kind, dev_id):
         if not IS_WINDOWS or not dev_id:
