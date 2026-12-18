@@ -639,6 +639,7 @@ class Shell(QObject):
     appsChanged = Signal()
     appUpdateAvailable = Signal(str, str)
     audioConfigChanged = Signal(int, bool)
+    audioDevicesReady = Signal(str, bool)
     powerProfileChanged = Signal(str)
     sleepInhibitedChanged = Signal(bool)
     telemetryUpdated = Signal("QVariantMap")
@@ -661,6 +662,8 @@ class Shell(QObject):
         self._color_picker_win = None
         self._tray = None
         self._win_audio = wp.WinAudioController() if (IS_WINDOWS and wp) else None
+        if self._win_audio:
+            self.refreshAudioDevices()
         self._win_lhm = wp.WinLhmMiniPoller(APP_DIR) if (IS_WINDOWS and wp) else None
         self._init_extra()
         self._menu_path = MENU_PATH
@@ -2867,17 +2870,19 @@ class Shell(QObject):
     @Slot(str, result=str)
     def listAudioDevices(self, kind="output"):
         if IS_WINDOWS and self._win_audio:
-            return json.dumps(self._win_audio.list_devices(kind))
+            return json.dumps(self._win_audio.cached_devices(kind))
         return "[]"
+
+    @Slot()
+    def refreshAudioDevices(self):
+        if IS_WINDOWS and self._win_audio:
+            for kind in ("output", "input"):
+                self._win_audio.queue_devices(kind, self.audioDevicesReady.emit)
 
     @Slot(str, str)
     def setDefaultAudioDevice(self, kind, dev_id):
         if IS_WINDOWS and self._win_audio:
-            # Switching goes through the Windows audio service and can stall for a while
-            # when the system is busy; QML already shows the new choice, so do it off-thread.
-            self._win_audio.mark_default_cached(kind, dev_id)
-            threading.Thread(target=self._win_audio.set_default_device, args=(kind, dev_id),
-                             name="RavenSpotAudioDefault", daemon=True).start()
+            self._win_audio.queue_devices(kind, self.audioDevicesReady.emit, dev_id)
 
     @Slot(result="QVariantMap")
     def currentTheme(self):

@@ -886,6 +886,10 @@ class WinAudioController:
         self._pycaw_ok = False
         self._dev_cache = {}  # kind -> (monotonic time, [device dicts])
         self._dev_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._audio_jobs = {}
+        self._pending_choice = {}
+        self._audio_worker = None
         if IS_WINDOWS:
             try:
                 import pycaw  # noqa: F401
@@ -1026,34 +1030,87 @@ class WinAudioController:
         if not self._pycaw_ok:
             return []
         kind = "input" if kind == "input" else "output"
-        cache = self._dev_cache
-        if max_age is not None:
-            hit = cache.get(kind)
-            if hit and (time.monotonic() - hit[0]) <= max_age:
+        with self._dev_lock:
+            with self._state_lock:
+                hit = self._dev_cache.get(kind)
+            if hit and max_age is not None and time.monotonic() - hit[0] <= max_age:
                 return [dict(d) for d in hit[1]]
-        with self._dev_lock:  # one enumeration at a time; others reuse its result
             try:
                 out = self._with_com(lambda: self._enum_active(kind))
             except Exception:
-                hit = cache.get(kind)
                 return [dict(d) for d in hit[1]] if hit else []
-            cache[kind] = (time.monotonic(), out)
+            with self._state_lock:
+                self._dev_cache[kind] = (time.monotonic(), out)
             return [dict(d) for d in out]
 
+    @staticmethod
+    def _selected(devices, dev_id):
+        rows = [dict(d, isDefault=d["id"] == dev_id) for d in devices]
+        return sorted(rows, key=lambda d: (not d["isDefault"], fold_text(d["name"])))
+
     def cached_devices(self, kind="output"):
-        """Last known list (may be stale or empty); never touches COM."""
-        hit = self._dev_cache.get("input" if kind == "input" else "output")
-        return [dict(d) for d in hit[1]] if hit else []
+        """Read a snapshot without waiting for Windows. Pending choices are temporary."""
+        kind = "input" if kind == "input" else "output"
+        with self._state_lock:
+            hit = self._dev_cache.get(kind)
+            pending = self._pending_choice.get(kind)
+        if not hit:
+            return []
+        if pending:
+            return self._selected(hit[1], pending[0])
+        return [dict(d) for d in hit[1]]
 
     def mark_default_cached(self, kind, dev_id):
-        """Update the cached default after a user choice, so the next open is instant and right."""
-        cache = self._dev_cache
+        """Record a confirmed choice, including when the next COM scan fails."""
         kind = "input" if kind == "input" else "output"
-        hit = cache.get(kind)
-        if hit:
-            lst = [dict(d, isDefault=(d["id"] == dev_id)) for d in hit[1]]
-            lst.sort(key=lambda x: (0 if x["isDefault"] else 1, fold_text(x["name"])))
-            cache[kind] = (hit[0], lst)
+        with self._state_lock:
+            hit = self._dev_cache.get(kind)
+            if hit:
+                self._dev_cache[kind] = (hit[0], self._selected(hit[1], dev_id))
+
+    def queue_devices(self, kind, notify, dev_id=None):
+        """Serialize COM work. Keep at most one waiting job per direction."""
+        if kind not in ("input", "output") or dev_id == "":
+            return
+        with self._state_lock:
+            if dev_id is None and kind in self._pending_choice:
+                return
+            job = (dev_id, notify)
+            self._audio_jobs[kind] = job
+            if dev_id is not None:
+                self._pending_choice[kind] = job
+            if self._audio_worker is None:
+                self._audio_worker = threading.Thread(
+                    target=self._run_audio_jobs, name="RavenSpotAudio", daemon=True)
+                self._audio_worker.start()
+
+    def _run_audio_jobs(self):
+        while True:
+            with self._state_lock:
+                if not self._audio_jobs:
+                    self._audio_worker = None
+                    return
+                kind = next(iter(self._audio_jobs))
+                job = self._audio_jobs.pop(kind)
+            dev_id, notify = job
+            ok = True
+            try:
+                if dev_id is not None:
+                    ok = bool(self.set_default_device(kind, dev_id))
+                    if ok:
+                        self.mark_default_cached(kind, dev_id)
+                self.list_devices(kind)
+            except Exception:
+                ok = False
+            with self._state_lock:
+                if self._pending_choice.get(kind) is job:
+                    del self._pending_choice[kind]
+                if kind in self._pending_choice:
+                    continue
+            try:
+                notify(kind, ok)
+            except RuntimeError:
+                pass  # The Qt receiver may be gone during shutdown.
 
     def set_default_device(self, kind, dev_id):
         if not IS_WINDOWS or not dev_id:

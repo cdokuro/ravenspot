@@ -125,18 +125,32 @@ Window {
     // Ses cihazı paneli: sistemin çıkış (hoparlör/kulaklık) ve giriş (mikrofon) cihazları
     property var audioOutputs: []
     property var audioInputs: []
+    property string deviceError: ""
     function refreshAudioDevices() {
+        if (typeof Shell.refreshAudioDevices === "function") Shell.refreshAudioDevices()
+        readAudioDevices()
+    }
+    function readAudioDevices() {
         try { root.audioOutputs = JSON.parse(Shell.listAudioDevices("output") || "[]") } catch (e) { root.audioOutputs = [] }
         try { root.audioInputs = JSON.parse(Shell.listAudioDevices("input") || "[]") } catch (e) { root.audioInputs = [] }
     }
     function chooseAudioDevice(kind, id) {
         Shell.playCreamy()
+        root.deviceError = ""
         Shell.setDefaultAudioDevice(kind, id)
-        // pactl ayrı süreçte çalışır; seçim işaretini hemen güncelle
+        // Seçim işaretini bekletmeden göster. Son sonucu sistemden oku.
         var list = (kind === "input" ? root.audioInputs : root.audioOutputs).map(function(d) {
             return { id: d.id, name: d.name, isDefault: d.id === id }
         })
         if (kind === "input") root.audioInputs = list; else root.audioOutputs = list
+    }
+    Connections {
+        target: Shell
+        ignoreUnknownSignals: true
+        function onAudioDevicesReady(kind, ok) {
+            if (!ok) root.deviceError = "Ses aygıtı değiştirilemedi."
+            if (root.audioFlyoutOpen) root.readAudioDevices()
+        }
     }
     property int sysVolume: 50
     property bool sysMuted: false
@@ -3747,6 +3761,15 @@ Window {
                 anchors.top: parent.top
                 anchors.margins: 10
                 spacing: 2
+
+                Text {
+                    visible: root.deviceError.length > 0
+                    width: parent.width
+                    text: root.deviceError
+                    color: root.fgDim
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: 12
+                }
 
                 Repeater {
                     model: [

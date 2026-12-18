@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from threading import Event
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -55,6 +56,62 @@ class TestAudioDeviceCache(unittest.TestCase):
             out = self.c.list_devices("output")
         out[0]["name"] = "changed"
         self.assertNotEqual(self.c.cached_devices("output")[0]["name"], "changed")
+
+
+    def test_rapid_choices_serialize_and_only_latest_is_reported(self):
+        entered, release, done = Event(), Event(), Event()
+        calls, updates = [], []
+        def switch(kind, device):
+            calls.append(device)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(2)
+            return True
+
+        def notify(kind, ok):
+            updates.append((kind, ok))
+            done.set()
+
+        a, b = "{0.0.0.a}", "{0.0.0.b}"
+        with patch.object(self.c, "_enum_active", side_effect=lambda k: _devs(calls[-1] if calls else a)), \
+                patch.object(self.c, "set_default_device", side_effect=switch):
+            self.c.list_devices()
+            self.c.queue_devices("output", notify, b)
+            self.assertTrue(entered.wait(2))
+            self.c.queue_devices("output", notify, a)
+            self.c.queue_devices("output", notify)
+            self.assertEqual(self.c.cached_devices()[0]["id"], a)
+            release.set()
+            self.assertTrue(done.wait(2))
+            self.assertEqual(calls, [b, a])
+            self.assertEqual(updates, [("output", True)])
+            self.assertEqual(self.c.cached_devices()[0]["id"], a)
+
+    def test_failed_switch_restores_confirmed_default(self):
+        done = Event()
+        updates = []
+        a, b = "{0.0.0.a}", "{0.0.0.b}"
+        with patch.object(self.c, "_enum_active", side_effect=[_devs(a), OSError()]), \
+                patch.object(self.c, "set_default_device", return_value=False):
+            self.c.list_devices("input")
+            self.c.queue_devices("input", lambda k, ok: (updates.append(ok), done.set()), b)
+            self.assertTrue(done.wait(2))
+            self.assertEqual(updates, [False])
+            self.assertEqual(self.c.cached_devices("input")[0]["id"], a)
+
+    def test_background_scan_never_holds_snapshot_lock(self):
+        entered, release, done = Event(), Event(), Event()
+        def scan(kind):
+            entered.set()
+            release.wait(2)
+            return _devs("{0.0.0.a}")
+        with patch.object(self.c, "_enum_active", side_effect=scan):
+            self.c.queue_devices("input", lambda k, ok: done.set())
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(self.c.cached_devices("input"), [])
+            release.set()
+            self.assertTrue(done.wait(2))
+            self.assertEqual(len(self.c.cached_devices("input")), 2)
 
 
 if __name__ == "__main__":
