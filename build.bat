@@ -28,7 +28,7 @@ if errorlevel 1 (
 
 echo.
 echo [2/3] PyInstaller ile RavenSpot.exe derleniyor...
-pyinstaller --noconsole --onefile --name "RavenSpot" ^
+pyinstaller --noconsole --onefile --icon "assets/ravenspot.ico" --name "RavenSpot" ^
     --hidden-import=win_platform ^
     --hidden-import=pycaw ^
     --hidden-import=pycaw.pycaw ^

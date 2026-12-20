@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 
 # ── Platform Path & IPC Definitions ───────────────────────────
 IS_WINDOWS = sys.platform == "win32"
@@ -3736,6 +3736,8 @@ def main():
     # ── Daemon Başlatma ──────────────────────────────────────────
     QApplication.setDesktopFileName("ravenspot")
     app = QApplication(sys.argv)
+    app_icon = QIcon(os.path.join(APP_DIR, "assets", "ravenspot.ico" if IS_WINDOWS else "ravenspot.png"))
+    app.setWindowIcon(app_icon)
     app.setQuitOnLastWindowClosed(False)
 
     # Eski soket dosyasını / pipe temizle
@@ -3821,9 +3823,7 @@ def main():
     # Windows System Tray Icon
     tray = None
     if IS_WINDOWS and QSystemTrayIcon.isSystemTrayAvailable():
-        tray_icon_path = candy_resolver.resolve("applications-all", theme_name=shell.currentTheme().get("iconTheme")) if candy_resolver else ""
-        tray_icon = QIcon(tray_icon_path) if tray_icon_path else QIcon.fromTheme("applications-all")
-        tray = QSystemTrayIcon(tray_icon, app)
+        tray = QSystemTrayIcon(app_icon, app)
         tray.setToolTip("RavenSpot — Win: Open • Alt+Space: Windows Start Menu")
         tray_menu = QMenu()
         act_open = QAction("Open RavenSpot (Win)", tray_menu)

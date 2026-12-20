@@ -12,6 +12,7 @@
 #include <csignal>
 
 #include <QGuiApplication>
+#include <QIcon>
 #include <QSocketNotifier>
 #include <QJsonObject>
 #include <QDateTime>
@@ -245,6 +246,7 @@ int main(int argc, char *argv[]) {
     }
 
     // Veri dosyaları (emoji.json) Menu.qml'in yanındaki assets/ dizininde
+    app.setWindowIcon(QIcon(QFileInfo(qmlPath).absolutePath() + QStringLiteral("/assets/ravenspot.png")));
     shellBridge->setAssetsDir(QFileInfo(qmlPath).absolutePath() + QStringLiteral("/assets"));
     engine.load(QUrl::fromLocalFile(qmlPath));
     if (engine.rootObjects().isEmpty()) {
