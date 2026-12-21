@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 
-__version__ = "0.4.3"
+__version__ = "0.4.4"
 
 # ── Platform Path & IPC Definitions ───────────────────────────
 IS_WINDOWS = sys.platform == "win32"

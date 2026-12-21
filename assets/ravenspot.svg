@@ -1,53 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <defs>
-    <linearGradient id="bgGrad" x1="24" y1="16" x2="232" y2="244" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#132B52"/>
-      <stop offset="0.55" stop-color="#0B1933"/>
-      <stop offset="1" stop-color="#060E1F"/>
-    </linearGradient>
-
-    <radialGradient id="spotGlow" cx="206" cy="66" r="34" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#67E8F9" stop-opacity="0.72"/>
-      <stop offset="0.48" stop-color="#06B6D4" stop-opacity="0.26"/>
-      <stop offset="1" stop-color="#06B6D4" stop-opacity="0"/>
-    </radialGradient>
-
-    <radialGradient id="spotCore" cx="204" cy="64" r="15" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="0.65" stop-color="#E0FDFE"/>
-      <stop offset="1" stop-color="#22D3EE"/>
-    </radialGradient>
-
-    <linearGradient id="ravenMain" x1="188" y1="74" x2="40" y2="190" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="0.34" stop-color="#D5FBFE"/>
-      <stop offset="0.68" stop-color="#22D3EE"/>
-      <stop offset="1" stop-color="#0891B2"/>
-    </linearGradient>
-
-    <linearGradient id="ravenShade" x1="182" y1="98" x2="94" y2="202" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#67E8F9"/>
-      <stop offset="0.45" stop-color="#06B6D4"/>
-      <stop offset="1" stop-color="#0E7490"/>
+    <linearGradient id="tile" x1="15%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0" stop-color="#008C91"/>
+      <stop offset="1" stop-color="#003940"/>
     </linearGradient>
   </defs>
-
-  <!-- Midnight navy rounded square with transparent corners -->
-  <rect x="8" y="8" width="240" height="240" rx="54" ry="54" fill="url(#bgGrad)" stroke="#1E4174" stroke-width="4"/>
-
-  <!-- Luminous light spot -->
-  <circle cx="206" cy="66" r="34" fill="url(#spotGlow)"/>
-  <circle cx="206" cy="66" r="14" fill="url(#spotCore)"/>
-
-  <!-- Sculpted lower mandible & throat hackle turquoise facet -->
-  <path d="M 114,100 C 139,99 162,99 183,101 C 166,109 147,115 128,118 C 128,146 120,176 102,202 C 94,196 89,187 85,178 L 96,106 Z" fill="url(#ravenShade)"/>
-
-  <!-- Stylized raven head, overhanging corvid upper beak & swept nape plumes -->
-  <path d="M 94,66 C 130,64 166,76 190,99 C 166,98 142,99 118,101 C 109,102 104,107 101,117 C 97,140 91,164 84,180 C 72,182 58,182 46,180 C 49,166 55,154 64,144 C 54,146 44,146 36,144 C 42,108 58,80 78,70 C 83,67 88,66 94,66 Z" fill="url(#ravenMain)"/>
-
-  <!-- Crisp closed-beak cleft line -->
-  <path d="M 120,101 C 142,99 163,99 182,100" fill="none" stroke="#08152B" stroke-width="3.2" stroke-linecap="round"/>
-
-  <!-- Noble geometric raven eye aligned toward the light spot -->
-  <path d="M 94,90 L 109,84 L 118,88 C 113,95 102,97 94,90 Z" fill="#08152B"/>
+  <path fill="url(#tile)" d="M68 0 H188 Q256 0 256 68 V188 Q256 256 188 256 H68 Q0 256 0 188 V68 Q0 0 68 0 Z"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M17 115 Q19 93 39 83 C46 62 61 52 82 52 C110 52 127 70 127 98 Q127 127 103 138 L129 196 H99 L75 145 H69 V182 L41 202 V104 Q27 106 17 115 Z M77 79 L69 100 V119 H81 Q99 119 99 99 Q99 79 81 79 Z M44 85 L65 76 C62 91 53 95 44 85 Z"/>
+  <path fill="#69FFEB" fill-rule="evenodd" d="M144 52 H184 C216 52 234 70 234 100 C234 130 215 148 184 148 H173 V196 H144 Z M173 78 V122 H184 Q205 122 205 100 Q205 78 184 78 Z"/>
 </svg>
